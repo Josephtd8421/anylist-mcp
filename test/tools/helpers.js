@@ -57,6 +57,10 @@ export class MockAnyListClient {
     this._stores = [];
   }
 
+  usageSummary() {
+    return 'Account downloads in the last hour: 1 of 20.';
+  }
+
   async connect(listName = null) {
     const name = listName || process.env.ANYLIST_LIST_NAME || 'Test List';
     this._connected = true;

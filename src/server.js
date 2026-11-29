@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import dotenv from "dotenv";
 import AnyListClient from "./anylist-client.js";
+import { USAGE_RULES } from "./usage-rules.js";
 import { registerAllTools } from "./tools/index.js";
 
 dotenv.config();
@@ -15,7 +16,7 @@ const anylistClient = new AnyListClient();
 const server = new McpServer({
   name: "anylist-mcp-server",
   version: "1.9.0",
-});
+}, { instructions: USAGE_RULES });
 
 registerAllTools(server, () => anylistClient);
 

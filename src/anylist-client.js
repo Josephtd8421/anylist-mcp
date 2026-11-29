@@ -1,31 +1,91 @@
 import AnyList from '../anylist-js/lib/index.js';
 import uuid from '../anylist-js/lib/uuid.js';
 import FormData from 'form-data';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { normalizeRecipe } from './recipe-normalizer.js';
 
 // Every read of an AnyList account is a download of the whole account (every
 // list with its items, recipes, meal plan) from data/user-data/get. AnyList
 // pauses syncing for an account that does this too often, so downloads are
 // rationed: cached data is reused for a while, there is an hourly cap, and a
-// 429 from AnyList stops all calls for that account for an hour.
-const REFRESH_TTL_MS = (Number(process.env.ANYLIST_REFRESH_SECONDS) || 120) * 1000;
+// 429 from AnyList stops every call for that account (sign-in included) until
+// AnyList's retry_after has passed. Nothing is retried automatically.
+const REFRESH_TTL_MS = (Number(process.env.ANYLIST_REFRESH_SECONDS) || 300) * 1000;
 const MIN_FORCED_GAP_MS = 5 * 1000;
 const MAX_DOWNLOADS_PER_HOUR = Number(process.env.ANYLIST_MAX_DOWNLOADS_PER_HOUR) || 20;
 const HOUR_MS = 60 * 60 * 1000;
-const COOLDOWN_MS = HOUR_MS;
+// AnyList's pause lasts about an hour when it gives no delay.
+const FALLBACK_COOLDOWN_MS = HOUR_MS;
 
 // Kept per account and shared by every client for it in this process, so a
 // new session can't reset the hourly cap or the cooldown.
 const accounts = new Map();
+// Where cooldowns are saved, so a restart doesn't sign in again mid-cooldown.
+let cooldownFile = null;
+
+function accountKey(username) {
+  return crypto.createHash('sha256').update(username.toLowerCase()).digest('hex');
+}
 
 function accountState(username) {
-  const key = username.toLowerCase();
-  if (!accounts.has(key)) accounts.set(key, { blockedUntil: 0, downloads: [] });
+  const key = accountKey(username);
+  if (!accounts.has(key)) {
+    accounts.set(key, { blockedUntil: 0, downloads: [], totalDownloads: 0, rateLimited: 0 });
+  }
   return accounts.get(key);
+}
+
+function saveCooldowns() {
+  if (!cooldownFile) return;
+  const now = Date.now();
+  const saved = {};
+  for (const [key, { blockedUntil }] of accounts) {
+    if (blockedUntil > now) saved[key] = blockedUntil;
+  }
+  try {
+    fs.writeFileSync(cooldownFile, JSON.stringify(saved));
+  } catch (error) {
+    console.error(`Could not save AnyList cooldowns: ${error.message}`);
+  }
+}
+
+/** Load saved cooldowns from `file` and save new ones there. */
+export function setCooldownFile(file) {
+  cooldownFile = file;
+  try {
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    for (const [key, blockedUntil] of Object.entries(saved)) {
+      if (!accounts.has(key)) accounts.set(key, { blockedUntil: 0, downloads: [], totalDownloads: 0, rateLimited: 0 });
+      const state = accounts.get(key);
+      state.blockedUntil = Math.max(state.blockedUntil, Number(blockedUntil) || 0);
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.error(`Could not read AnyList cooldowns: ${error.message}`);
+  }
+}
+
+/**
+ * How long a 429 asks us to wait, in ms: the longer of the Retry-After header
+ * and a JSON body's retry_after (both seconds; AnyList sends
+ * {"error":"sync_rate_limited","retry_after":3598}), else an hour.
+ */
+export function retryAfterMs(response) {
+  const delays = [];
+  const header = Number(response.headers?.['retry-after']);
+  if (Number.isFinite(header) && header > 0) delays.push(header * 1000);
+  try {
+    const raw = response.rawBody ?? response.body;
+    const body = Buffer.isBuffer(raw) || typeof raw === 'string' ? JSON.parse(raw.toString()) : raw;
+    const seconds = Number(body?.retry_after);
+    if (Number.isFinite(seconds) && seconds > 0) delays.push(seconds * 1000);
+  } catch { /* not JSON */ }
+  return delays.length > 0 ? Math.max(...delays) : FALLBACK_COOLDOWN_MS;
 }
 
 export function resetAccountStateForTests() {
   accounts.clear();
+  cooldownFile = null;
 }
 
 class AnyListClient {
@@ -65,18 +125,43 @@ class AnyListClient {
     }
   }
 
-  // Every request this client makes is refused while the account is cooling
-  // down, and any 429 starts the cooldown.
+  // Every request this client makes, sign-in and token refresh included, is
+  // refused while the account is cooling down, and any 429 starts the cooldown.
   _guardRequests(anylist) {
-    const { hooks } = anylist.client.defaults.options;
-    hooks.beforeRequest.push(() => this._assertNotBlocked());
-    hooks.afterResponse.push(response => {
-      if (response.statusCode === 429) {
-        this._state().blockedUntil = Date.now() + COOLDOWN_MS;
-        console.error('AnyList returned 429; pausing all AnyList calls for this account for 60 minutes');
-      }
+    const before = () => this._assertNotBlocked();
+    const after = response => {
+      if (response.statusCode === 429) this._rateLimited(response);
       return response;
-    });
+    };
+    const { hooks } = anylist.client.defaults.options;
+    hooks.beforeRequest.push(before);
+    hooks.afterResponse.push(after);
+    // anylist-js signs in and refreshes tokens through authClient, which
+    // can't be changed in place.
+    anylist.authClient = anylist.authClient.extend({ hooks: { beforeRequest: [before], afterResponse: [after] } });
+  }
+
+  _rateLimited(response) {
+    const state = this._state();
+    state.rateLimited++;
+    state.blockedUntil = Math.max(state.blockedUntil, Date.now() + retryAfterMs(response));
+    saveCooldowns();
+    const minutes = Math.ceil((state.blockedUntil - Date.now()) / 60000);
+    console.error(`AnyList returned 429; no AnyList calls for this account for ${minutes} minute(s)`);
+  }
+
+  /** Download counts and any cooldown, for health_check. No account data. */
+  usageSummary() {
+    const state = this._state();
+    const now = Date.now();
+    const recent = state.downloads.filter(t => now - t < HOUR_MS).length;
+    const lines = [
+      `Account downloads in the last hour: ${recent} of ${MAX_DOWNLOADS_PER_HOUR}. Since start: ${state.totalDownloads}. Rate-limited responses: ${state.rateLimited}.`,
+    ];
+    if (now < state.blockedUntil) {
+      lines.push(`Cooling down: no AnyList calls for ${Math.ceil((state.blockedUntil - now) / 60000)} more minute(s).`);
+    }
+    return lines.join('\n');
   }
 
   // Signs in once and loads the account's lists. Needs no target list, so
@@ -108,6 +193,8 @@ class AnyListClient {
    * MAX_DOWNLOADS_PER_HOUR times an hour per account.
    */
   async refresh(force = false) {
+    // Overlapping reads share one download.
+    if (this._refreshing) return this._refreshing;
     const age = Date.now() - (this._fetchedAt || 0);
     if (this.client._userData && age < (force ? MIN_FORCED_GAP_MS : REFRESH_TTL_MS)) return;
 
@@ -123,15 +210,19 @@ class AnyListClient {
       throw new Error(`AnyList download cap (${MAX_DOWNLOADS_PER_HOUR}/hour) reached. Try again later.`);
     }
     state.downloads.push(now);
+    state.totalDownloads++;
 
-    await this.client.getLists();
-    this._fetchedAt = Date.now();
-    // Set here so anylist-js never downloads the account itself to find it.
-    this.client.recipeDataId = this.client._userData.recipeDataResponse?.recipeDataId ?? this.client.recipeDataId;
-    // getLists() rebuilds every List, so re-point the connected one.
-    if (this.targetList) {
-      this.targetList = this.client.getListById(this.targetList.identifier) || null;
-    }
+    this._refreshing = (async () => {
+      await this.client.getLists();
+      this._fetchedAt = Date.now();
+      // Set here so anylist-js never downloads the account itself to find it.
+      this.client.recipeDataId = this.client._userData.recipeDataResponse?.recipeDataId ?? this.client.recipeDataId;
+      // getLists() rebuilds every List, so re-point the connected one.
+      if (this.targetList) {
+        this.targetList = this.client.getListById(this.targetList.identifier) || null;
+      }
+    })().finally(() => { this._refreshing = null; });
+    return this._refreshing;
   }
 
   // After a write the cache no longer matches AnyList; the next read refreshes.

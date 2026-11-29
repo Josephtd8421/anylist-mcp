@@ -17,6 +17,8 @@ import { getOrCreateSession } from "./session-manager.js";
 import oauthRouter, { requireBearerToken } from "./auth/oauth.js";
 import onboardingRouter from "./onboarding.js";
 import { registerAllTools } from "../tools/index.js";
+import { setCooldownFile } from "../anylist-client.js";
+import { USAGE_RULES } from "../usage-rules.js";
 import { isGoogleEnabled } from "./auth/providers/google.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -143,7 +145,7 @@ app.use(onboardingRouter);
 const mcpSessions = new Map(); // sessionId → { server, transport }
 
 function createMcpServer(userId) {
-  const mcpServer = new McpServer({ name: "anylist-mcp-server", version: "1.9.0" });
+  const mcpServer = new McpServer({ name: "anylist-mcp-server", version: "1.9.0" }, { instructions: USAGE_RULES });
   registerAllTools(mcpServer, () => getOrCreateSession(userId));
   return mcpServer;
 }
@@ -233,6 +235,9 @@ app.post("/sse",      requireBearerToken, handleMcp); // HA uses Streamable HTTP
 app.post("/messages", requireBearerToken, handleSseMessage);
 
 // A failed background AnyList call must not take the whole server down.
+// Keep AnyList cooldowns across restarts, next to the database.
+setCooldownFile(path.join(process.env.DATA_DIR || "/data", "anylist-cooldown.json"));
+
 process.on("unhandledRejection", (error) => {
   console.error("Unhandled rejection:", error);
 });

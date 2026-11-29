@@ -1,7 +1,10 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import AnyList from '../anylist-js/lib/index.js';
-import AnyListClient, { resetAccountStateForTests } from '../src/anylist-client.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import AnyListClient, { resetAccountStateForTests, setCooldownFile, retryAfterMs } from '../src/anylist-client.js';
 
 // Every data/user-data/get is a download of the whole AnyList account, and
 // AnyList pauses syncing for accounts that download too often. These tests
@@ -96,6 +99,18 @@ describe('AnyList download budget', () => {
     }
     assert.equal(ctx.counter.downloads, 20);
   });
+
+  it('shares one download between overlapping reads', async () => {
+    await ctx.client.connect('Shared Grocery List');
+    ctx.client._markStale();
+    await Promise.all([ctx.client.refresh(), ctx.client.refresh(), ctx.client.getRecipes()]);
+    assert.equal(ctx.counter.downloads, 2);
+  });
+
+  it('reports download counts without account data', async () => {
+    await ctx.client.connect('Shared Grocery List');
+    assert.match(ctx.client.usageSummary(), /last hour: 1 of 20\. Since start: 1\. Rate-limited responses: 0\./);
+  });
 });
 
 describe('AnyList 429 cooldown', () => {
@@ -106,7 +121,14 @@ describe('AnyList 429 cooldown', () => {
     const client = new AnyListClient({ username: 'u', password: 'p' });
     client._guardRequests(anylist);
     const { hooks } = anylist.client.defaults.options;
-    return { client, before: hooks.beforeRequest.at(-1), after: hooks.afterResponse.at(-1) };
+    const auth = anylist.authClient.defaults.options.hooks;
+    return {
+      client,
+      before: hooks.beforeRequest.at(-1),
+      after: hooks.afterResponse.at(-1),
+      authBefore: auth.beforeRequest.at(-1),
+      authAfter: auth.afterResponse.at(-1),
+    };
   }
 
   it('lets requests through until AnyList answers 429', () => {
@@ -126,5 +148,31 @@ describe('AnyList 429 cooldown', () => {
     assert.equal(fresh.client, null);
     client._state().blockedUntil = Date.now() - 1;
     before();
+  });
+
+  it('waits as long as AnyList asks in retry_after', () => {
+    const body = Buffer.from(JSON.stringify({ error: 'sync_rate_limited', retry_after: 3598 }));
+    assert.equal(retryAfterMs({ statusCode: 429, headers: {}, body }), 3598 * 1000);
+    assert.equal(retryAfterMs({ statusCode: 429, headers: { 'retry-after': '7200' }, body }), 7200 * 1000);
+    assert.equal(retryAfterMs({ statusCode: 429, headers: {}, body: 'Too Many Requests' }), 60 * 60 * 1000);
+  });
+
+  it('blocks sign-in and token refresh too, and a 429 there starts the cooldown', () => {
+    const { authBefore, authAfter, before } = guarded();
+    authBefore();
+    authAfter({ statusCode: 429, headers: { 'retry-after': '120' } });
+    assert.throws(() => authBefore(), /No AnyList calls for 2 more minute/);
+    assert.throws(() => before(), /limiting this account/);
+  });
+
+  it('keeps a cooldown across a restart', () => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'anylist-')), 'cooldown.json');
+    setCooldownFile(file);
+    guarded().after({ statusCode: 429, headers: {}, body: '{"retry_after":1800}' });
+    // Saved under a hash, never the username itself.
+    assert.ok(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))).every(k => /^[0-9a-f]{64}$/.test(k)));
+    resetAccountStateForTests();
+    setCooldownFile(file);
+    assert.throws(() => guarded().before(), /No AnyList calls for 30 more minute/);
   });
 });
