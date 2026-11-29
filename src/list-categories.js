@@ -21,20 +21,18 @@ export function slugify(name) {
 }
 
 /**
- * Re-fetch the account's lists so category data is current, then re-select
- * the connected list. Category changes made in the apps don't reach the
- * cached copy otherwise.
+ * Bring the connected list up to date (within the client's refresh TTL, or
+ * just past a short gap with `force`) so category changes made in the apps
+ * show up, and return it.
  */
-export async function refreshTargetList(client) {
+export async function refreshTargetList(client, force = false) {
   if (!client.client || !client.targetList) {
     throw new Error('Not connected to any list. Call connect() first.');
   }
   const name = client.targetList.name;
-  await client.client.getLists();
-  const fresh = client.client.getListByName(name);
-  if (!fresh) throw new Error(`List "${name}" not found after refresh`);
-  client.targetList = fresh;
-  return fresh;
+  await client.refresh(force);
+  if (!client.targetList) throw new Error(`List "${name}" not found after refresh`);
+  return client.targetList;
 }
 
 /** Pick a category group (set) by name, or the list's first group. */
@@ -159,7 +157,12 @@ export async function setItemCategory(client, itemName, categoryName, setName = 
   }
 
   const anylist = client.client;
-  const raw = findRawItem(anylist, list.identifier, item.identifier);
+  let raw = findRawItem(anylist, list.identifier, item.identifier);
+  if (!raw) {
+    // Added since the last download, so the cached account data lacks it.
+    await refreshTargetList(client, true);
+    raw = findRawItem(anylist, list.identifier, item.identifier);
+  }
   if (!raw) throw new Error(`Could not load the full record for "${item.name}"; nothing was changed.`);
 
   const proto = anylist.protobuf;

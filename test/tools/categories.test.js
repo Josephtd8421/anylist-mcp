@@ -78,6 +78,11 @@ function buildAccount({ withSecondSet = false } = {}) {
       if (!this.targetList) throw new Error(`List "${name}" not found`);
       return true;
     },
+    // Stands in for AnyListClient.refresh: always re-reads the account data.
+    async refresh() {
+      await anylist.getLists();
+      this.targetList = anylist.getListByName(this.targetList.name) || null;
+    },
   };
   return { client, posts, groups };
 }

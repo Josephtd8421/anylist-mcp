@@ -232,6 +232,11 @@ app.get("/sse",       requireBearerToken, makeSseConnectHandler("/messages"));
 app.post("/sse",      requireBearerToken, handleMcp); // HA uses Streamable HTTP at this URL
 app.post("/messages", requireBearerToken, handleSseMessage);
 
+// A failed background AnyList call must not take the whole server down.
+process.on("unhandledRejection", (error) => {
+  console.error("Unhandled rejection:", error);
+});
+
 // ── Cleanup job ───────────────────────────────────────────────────────────────
 
 setInterval(deleteExpiredTokens, 60 * 60 * 1000); // hourly

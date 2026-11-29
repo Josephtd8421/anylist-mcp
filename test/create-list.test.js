@@ -1,7 +1,7 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import AnyList from '../anylist-js/lib/index.js';
-import AnyListClient from '../src/anylist-client.js';
+import AnyListClient, { resetAccountStateForTests } from '../src/anylist-client.js';
 
 // Exercises AnyListClient.createList against anylist-js's real protobuf
 // definitions, with a fake server standing in for the network.
@@ -23,6 +23,7 @@ function decodeOperation(protobuf, body) {
 }
 
 async function setup({ applyCreate = true } = {}) {
+  resetAccountStateForTests();
   const anylist = new AnyList({ email: 'test@example.com', password: 'unused' });
   anylist.uid = 'user-1';
   const serverLists = [{ identifier: 'list-1', name: 'Shared Grocery List', items: [] }];

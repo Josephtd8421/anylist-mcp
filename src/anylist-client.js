@@ -3,6 +3,31 @@ import uuid from '../anylist-js/lib/uuid.js';
 import FormData from 'form-data';
 import { normalizeRecipe } from './recipe-normalizer.js';
 
+// Every read of an AnyList account is a download of the whole account (every
+// list with its items, recipes, meal plan) from data/user-data/get. AnyList
+// pauses syncing for an account that does this too often, so downloads are
+// rationed: cached data is reused for a while, there is an hourly cap, and a
+// 429 from AnyList stops all calls for that account for an hour.
+const REFRESH_TTL_MS = (Number(process.env.ANYLIST_REFRESH_SECONDS) || 120) * 1000;
+const MIN_FORCED_GAP_MS = 5 * 1000;
+const MAX_DOWNLOADS_PER_HOUR = Number(process.env.ANYLIST_MAX_DOWNLOADS_PER_HOUR) || 20;
+const HOUR_MS = 60 * 60 * 1000;
+const COOLDOWN_MS = HOUR_MS;
+
+// Kept per account and shared by every client for it in this process, so a
+// new session can't reset the hourly cap or the cooldown.
+const accounts = new Map();
+
+function accountState(username) {
+  const key = username.toLowerCase();
+  if (!accounts.has(key)) accounts.set(key, { blockedUntil: 0, downloads: [] });
+  return accounts.get(key);
+}
+
+export function resetAccountStateForTests() {
+  accounts.clear();
+}
+
 class AnyListClient {
   /**
    * @param {{ username?: string, password?: string, defaultListName?: string }} [credentials]
@@ -28,17 +53,100 @@ class AnyListClient {
     return { username, password };
   }
 
+  _state() {
+    return accountState(this._credentials().username);
+  }
+
+  _assertNotBlocked() {
+    const { blockedUntil } = this._state();
+    if (Date.now() < blockedUntil) {
+      const minutes = Math.ceil((blockedUntil - Date.now()) / 60000);
+      throw new Error(`AnyList is limiting this account. No AnyList calls for ${minutes} more minute(s).`);
+    }
+  }
+
+  // Every request this client makes is refused while the account is cooling
+  // down, and any 429 starts the cooldown.
+  _guardRequests(anylist) {
+    const { hooks } = anylist.client.defaults.options;
+    hooks.beforeRequest.push(() => this._assertNotBlocked());
+    hooks.afterResponse.push(response => {
+      if (response.statusCode === 429) {
+        this._state().blockedUntil = Date.now() + COOLDOWN_MS;
+        console.error('AnyList returned 429; pausing all AnyList calls for this account for 60 minutes');
+      }
+      return response;
+    });
+  }
+
   // Signs in once and loads the account's lists. Needs no target list, so
   // account-level actions like createList work without a default list.
   async authenticate() {
     if (this.client) return;
     const { username, password } = this._credentials();
+    this._assertNotBlocked();
     const client = new AnyList({ email: username, password });
+    this._guardRequests(client);
     console.error(`Connecting to AnyList as ${username}...`);
-    await client.login();
+    // No websocket: on every change to any list it has each client download
+    // the whole account again, and nothing here uses those updates.
+    await client.login(false);
     console.error('Successfully authenticated with AnyList');
-    await client.getLists();
     this.client = client;
+    try {
+      await this.refresh(true);
+    } catch (error) {
+      this.client = null;
+      throw error;
+    }
+  }
+
+  /**
+   * Bring the cached account data up to date. Reuses the cache while it is
+   * younger than the refresh TTL; `force` (after writes, to read them back)
+   * only waits out a short gap. Never downloads more than
+   * MAX_DOWNLOADS_PER_HOUR times an hour per account.
+   */
+  async refresh(force = false) {
+    const age = Date.now() - (this._fetchedAt || 0);
+    if (this.client._userData && age < (force ? MIN_FORCED_GAP_MS : REFRESH_TTL_MS)) return;
+
+    this._assertNotBlocked();
+    const state = this._state();
+    const now = Date.now();
+    state.downloads = state.downloads.filter(t => now - t < HOUR_MS);
+    if (state.downloads.length >= MAX_DOWNLOADS_PER_HOUR) {
+      if (this.client._userData) {
+        console.error(`AnyList download cap (${MAX_DOWNLOADS_PER_HOUR}/hour) reached; using cached data`);
+        return;
+      }
+      throw new Error(`AnyList download cap (${MAX_DOWNLOADS_PER_HOUR}/hour) reached. Try again later.`);
+    }
+    state.downloads.push(now);
+
+    await this.client.getLists();
+    this._fetchedAt = Date.now();
+    // Set here so anylist-js never downloads the account itself to find it.
+    this.client.recipeDataId = this.client._userData.recipeDataResponse?.recipeDataId ?? this.client.recipeDataId;
+    // getLists() rebuilds every List, so re-point the connected one.
+    if (this.targetList) {
+      this.targetList = this.client.getListById(this.targetList.identifier) || null;
+    }
+  }
+
+  // After a write the cache no longer matches AnyList; the next read refreshes.
+  _markStale() {
+    this._fetchedAt = 0;
+  }
+
+  async _recipes() {
+    await this.refresh();
+    return this.client.getRecipes(false);
+  }
+
+  async _mealPlanEvents() {
+    await this.refresh();
+    return this.client.getMealPlanningCalendarEvents(false);
   }
 
   async connect(listName = null) {
@@ -51,13 +159,15 @@ class AnyListClient {
       throw error;
     }
 
-    // If already connected to the same list, skip reconnection
+    // Already connected to this list: only refresh if the cache is stale.
     if (this.client && this.targetList && this.targetList.name === targetListName) {
+      await this.refresh();
       return true;
     }
 
     try {
       await this.authenticate();
+      await this.refresh();
 
       // Find the target list
       console.error(`Looking for list: "${targetListName}"`);
@@ -125,11 +235,8 @@ class AnyListClient {
     form.append('operations', opList.toBuffer());
     await this.client.client.post('data/shopping-lists/update', { body: form });
 
-    await this.client.getLists();
-    // getLists() rebuilds every List, so re-point the connected one.
-    if (this.targetList) {
-      this.targetList = this.client.getListById(this.targetList.identifier);
-    }
+    this._markStale();
+    await this.refresh(true);
     const created = this.client.getListById(identifier);
     if (!created) {
       throw new Error(`AnyList accepted the request but list "${name}" did not appear`);
@@ -169,7 +276,7 @@ class AnyListClient {
           }
 
           console.error(`Unchecked existing item: ${existingItem.name}`);
-          existingItem.save();
+          await existingItem.save();
         } else {
 
           // Item already exists and is unchecked, no action needed
@@ -180,7 +287,7 @@ class AnyListClient {
           }
           // Category not used if item already has a category
 
-          existingItem.save();
+          await existingItem.save();
         }
       } else {
         // Item doesn't exist, create new one
@@ -515,7 +622,7 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      const recipes = await this.client.getRecipes();
+      const recipes = await this._recipes();
       let results = recipes.map(r => ({
         identifier: r.identifier,
         name: r.name,
@@ -544,7 +651,7 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      const recipes = await this.client.getRecipes();
+      const recipes = await this._recipes();
       const recipe = recipes.find(r => r.name && r.name.toLowerCase() === recipeName.toLowerCase());
       if (!recipe) {
         throw new Error(`Recipe "${recipeName}" not found`);
@@ -605,6 +712,7 @@ class AnyListClient {
         recipe.isNewRecipeFromWebImport = true;
         recipe.creationTimestamp = Date.now() / 1000;
         await recipe.save();
+        this._markStale();
         console.error(`Imported recipe from URL (native): ${recipe.name}`);
 
         return {
@@ -679,6 +787,7 @@ class AnyListClient {
       }
       const recipe = await this.client.createRecipe(recipeObj);
       await recipe.save();
+      this._markStale();
       console.error(`Created recipe: ${recipe.name}`);
       return { identifier: recipe.identifier, name: recipe.name };
     } catch (error) {
@@ -709,7 +818,7 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      const recipes = await this.client.getRecipes();
+      const recipes = await this._recipes();
       const matches = recipes.filter(r => r.name && r.name.toLowerCase() === recipeName.toLowerCase());
       if (matches.length === 0) {
         throw new Error(`Recipe "${recipeName}" not found`);
@@ -759,6 +868,7 @@ class AnyListClient {
 
       const recipe = await this.client.createRecipe(merged);
       await recipe.save();
+      this._markStale();
       console.error(`Updated recipe: ${recipe.name}`);
       return { identifier: recipe.identifier, name: recipe.name };
     } catch (error) {
@@ -771,12 +881,13 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      const recipes = await this.client.getRecipes();
+      const recipes = await this._recipes();
       const recipe = recipes.find(r => r.name && r.name.toLowerCase() === recipeName.toLowerCase());
       if (!recipe) {
         throw new Error(`Recipe "${recipeName}" not found`);
       }
       await recipe.delete();
+      this._markStale();
       console.error(`Deleted recipe: ${recipe.name}`);
     } catch (error) {
       throw new Error(`Failed to delete recipe: ${error.message}`);
@@ -790,7 +901,7 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      const events = await this.client.getMealPlanningCalendarEvents();
+      const events = await this._mealPlanEvents();
       return events.map(e => ({
         identifier: e.identifier,
         date: e.date instanceof Date ? e.date.toISOString().slice(0, 10) : String(e.date),
@@ -811,7 +922,7 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      await this.client.getMealPlanningCalendarEvents();
+      await this._mealPlanEvents();
       return (this.client.mealPlanningCalendarEventLabels || []).map(l => ({
         identifier: l.identifier,
         name: l.name,
@@ -835,6 +946,7 @@ class AnyListClient {
       if (details) eventObj.details = details;
       const event = await this.client.createEvent(eventObj);
       await event.save();
+      this._markStale();
       console.error(`Created meal plan event for ${date}`);
       return { identifier: event.identifier, date: date };
     } catch (error) {
@@ -847,12 +959,13 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      const events = await this.client.getMealPlanningCalendarEvents();
+      const events = await this._mealPlanEvents();
       const event = events.find(e => e.identifier === eventId);
       if (!event) {
         throw new Error(`Meal plan event "${eventId}" not found`);
       }
       await event.delete();
+      this._markStale();
       console.error(`Deleted meal plan event: ${eventId}`);
     } catch (error) {
       throw new Error(`Failed to delete meal plan event: ${error.message}`);
@@ -906,9 +1019,10 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      const userData = await this.client._getUserData(true);
+      await this.refresh();
+      const userData = this.client._userData;
       const collections = userData.recipeDataResponse.recipeCollections || [];
-      const recipes = await this.client.getRecipes();
+      const recipes = await this._recipes();
       return collections.map(c => ({
         identifier: c.identifier,
         name: c.name,
@@ -930,7 +1044,7 @@ class AnyListClient {
     try {
       const recipeIds = [];
       if (recipeNames.length > 0) {
-        const recipes = await this.client.getRecipes();
+        const recipes = await this._recipes();
         for (const rName of recipeNames) {
           const r = recipes.find(r => r.name && r.name.toLowerCase() === rName.toLowerCase());
           if (r) recipeIds.push(r.identifier);
@@ -938,6 +1052,7 @@ class AnyListClient {
       }
       const collection = this.client.createRecipeCollection({ name, recipeIds });
       await collection.save();
+      this._markStale();
       console.error(`Created recipe collection: ${name}`);
       return { identifier: collection.identifier, name: collection.name };
     } catch (error) {
@@ -950,12 +1065,14 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      const userData = await this.client._getUserData(true);
+      await this.refresh();
+      const userData = this.client._userData;
       const collections = userData.recipeDataResponse.recipeCollections || [];
       const raw = collections.find(c => c.name && c.name.toLowerCase() === name.toLowerCase());
       if (!raw) throw new Error(`Recipe collection "${name}" not found`);
       const collection = this.client.createRecipeCollection(raw);
       await collection.delete();
+      this._markStale();
       console.error(`Deleted recipe collection: ${name}`);
     } catch (error) {
       throw new Error(`Failed to delete recipe collection: ${error.message}`);

@@ -48,12 +48,16 @@ export function evictSession(userId) {
   if (session) {
     clearTimeout(session.timer);
     sessions.delete(userId);
+    closeClient(session.client);
   }
 }
 
 function resetIdleTimer(userId, session) {
   clearTimeout(session.timer);
-  session.timer = setTimeout(() => {
-    sessions.delete(userId);
-  }, IDLE_TIMEOUT_MS);
+  session.timer = setTimeout(() => evictSession(userId), IDLE_TIMEOUT_MS);
+}
+
+// A dropped client must be torn down, or its connection to AnyList lives on.
+function closeClient(client) {
+  client.disconnect().catch(error => console.error(error.message));
 }
